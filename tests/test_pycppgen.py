@@ -767,5 +767,74 @@ class TestGeneratedCpp(TestCase) :
             bool Check(CPrivate* object) { return pycppgen<CPrivate>::call_function("PublicFn", object); }
             """)
 
+class TestStaleOutput(TestCase) :
+    #a generation that ran while a merge rewrote the headers wrote a .gen.h from the header before the merge, just
+    #after the new header landed: newer than it, so taken as current from then on (VkFramework #225's members missing)
+    def test_a_header_older_than_its_output_but_changed_is_parsed_again(self) :
+        header = self.project.write("a.h", """
+            //$[[pycppgen]]
+            struct S
+            {
+                //$[[pycppgen serialize]]
+                int A;
+            };
+            """)
+        self.project.run()
+        self.assertHasNot("get_B_member_variable_info", self.project.read("a.gen.h"))
+        self.project.write("a.h", """
+            //$[[pycppgen]]
+            struct S
+            {
+                //$[[pycppgen serialize]]
+                int A;
+                //$[[pycppgen serialize]]
+                int B;
+            };
+            """)
+        #the new header older than the output and the cache, as the race left it
+        output = os.path.join(self.project.path, "a.gen.h")
+        cache = os.path.join(self.project.path, "pycppgen.cache")
+        old = min(os.path.getmtime(output), os.path.getmtime(cache)) - 10
+        os.utime(header, (old, old))
+        self.project.run()
+        self.assertHas("get_B_member_variable_info", self.project.read("a.gen.h"))
+
+class TestUnreadTags(TestCase) :
+    #a parse libclang gives up on part way through a class (here a macro it does not know) left the tagged members
+    #after that point out of the reflection, and the generation went on as if nothing had happened
+    def test_a_tag_no_declaration_read_stops_the_generation(self) :
+        self.project.write("a.h", """
+            //$[[pycppgen]]
+            struct S
+            {
+                //$[[pycppgen serialize]]
+                int A;
+                UNKNOWN_MACRO(x)
+                //$[[pycppgen serialize]]
+                int B;
+            };
+            """)
+        result = self.project.run(check=False)
+        self.assertNotEqual(result.returncode, 0)
+        out = result.stdout + result.stderr
+        self.assertHas("tagged declarations were not reflected", out)
+        tagOfB = self.project.read("a.h").splitlines().index("    //$[[pycppgen serialize]]", 5) + 1
+        self.assertHas(f"a.h({tagOfB}): a tag no declaration read", out)
+        self.assertHasNot(f"a.h({tagOfB - 3}): a tag no declaration read", out)	#A's, read
+
+    def test_errors_that_drop_nothing_are_let_through(self) :
+        #an include outside the paths given, as some engine headers have: nothing tagged is lost
+        self.project.write("a.h", """
+            #include "not_on_any_path.h"
+            //$[[pycppgen]]
+            struct S
+            {
+                //$[[pycppgen serialize]]
+                int A;
+            };
+            """)
+        self.project.run()
+        self.assertHas("get_A_member_variable_info", self.project.read("a.gen.h"))
+
 if __name__ == "__main__" :
     unittest.main()

@@ -1,4 +1,5 @@
 import clang.cindex
+import hashlib
 import traceback
 from clang.cindex import CursorKind
 from clang.cindex import AccessSpecifier
@@ -171,6 +172,9 @@ def ParseComments(cursor, kind : str = EParseComments.BeforeDecl):
         for t in tokens[firstTokenIndex:lastTokenIndex] :
             if t.kind == clang.cindex.TokenKind.COMMENT :
                 attribs += t.spelling + "\n"
+                #what RefuseUnreadTags checks the header's tags against
+                if "[[pycppgen" in t.spelling and t.location.file is not None and hasattr(TLS(), "ReadTagLines") :
+                    TLS().ReadTagLines.add((ResolvePath(t.location.file.name), t.location.line))
 
     result = {}
     oneMatch = False
@@ -1899,6 +1903,32 @@ def IsFileDifferent(file, content) :
     
     return fileContent != content
 
+def HashFile(file : str) -> str :
+    with open(file, "rb") as f :
+        return hashlib.sha1(f.read()).hexdigest()
+
+#a tag of the header that no declaration read: libclang, stopped by something it could not make sense of, skipped
+#what came after it (a class cut short), and its tagged members were left out of the reflection without a word.
+#errors alone do not tell: headers parse with some (an include outside the given paths, a .gen.hlsli not written
+#yet) and lose nothing. a tag left unread stops the generation, naming its line and the parse's errors
+#only a tag on a line of its own: one trailing a declaration is read only in the AfterDecl mode, and is ignored otherwise
+TAG_LINE_REGEX = re.compile(r"^\s*//\s*\$\[\[pycppgen(?![\w-])", flags=re.IGNORECASE)
+
+def RefuseUnreadTags(tu, tmpPath : str, file : str) :
+    tmp = ResolvePath(tmpPath)
+    #the parsed copy carries the HLSL declarations ahead of the header's own lines
+    offset = kHlslDeclarations.count("\n")
+    read = { line - offset for (name, line) in TLS().ReadTagLines if name == tmp }
+    with open(file, encoding="utf-8", errors="surrogateescape") as f :
+        tagLines = [i + 1 for i, line in enumerate(f) if TAG_LINE_REGEX.match(line)]
+    unread = [line for line in tagLines if line not in read]
+    if not unread :
+        return
+    errors = [d for d in tu.diagnostics if d.severity >= clang.cindex.Diagnostic.Error and d.location.file is not None]
+    report = "\n".join(f"  {file}({line}): a tag no declaration read" for line in unread)
+    report += "".join(f"\n  parse error: {d.location.file.name}({d.location.line - (offset if ResolvePath(d.location.file.name) == tmp else 0)}): {d.spelling}" for d in errors[:20])
+    raise RuntimeError(f"{file}: tagged declarations were not reflected (the parse stopped short of them?)\n{report}")
+
 def ProcessFile(file : str, compilerOptions, cacheFileTime: float) :
     global OutdatedFiles, FilesToCodeGen, PerFileData
 
@@ -1915,6 +1945,17 @@ def ProcessFile(file : str, compilerOptions, cacheFileTime: float) :
     isOutdated = file in OutdatedFiles or not os.path.exists(GetOutputFilePath(file))
     needsCodeGen = isOutdated
     needsParseTU = False
+
+    #the header's content, against what the cached node list was parsed from. modification times alone
+    #missed a header whose output was written just after it from an older copy of it: a generation running
+    #while a merge rewrote the headers left a .gen.h newer than its header, made from the header before the
+    #merge, and taken as current from then on (VkFramework #225's new members missing from the reflection)
+    contentHash = HashFile(file)
+    if PerFileData[file].get("ContentHash") != contentHash :
+        needsParseTU = True
+        needsCodeGen = True
+        if not isOutdated and "ContentHash" in PerFileData[file] :
+            atomic_print(f"changed since it was parsed: {file}")
 
     # if the input or output files are newer than the cache, force re-parsing
     if not IsFileUpToDate(file, CacheFile) or not IsFileUpToDate(GetOutputFilePath(file), CacheFile) :
@@ -1946,6 +1987,7 @@ def ProcessFile(file : str, compilerOptions, cacheFileTime: float) :
     tmpFilePath = None
     if needsParseTU :
         tu, tmpFilePath = ParseFile(file, compilerOptions)
+        PerFileData[file]["ContentHash"] = contentHash
 
         includedFiles = []
         for f in tu.get_includes() :
@@ -1953,8 +1995,10 @@ def ProcessFile(file : str, compilerOptions, cacheFileTime: float) :
         PerFileData[file]["IncludedFiles"] = sorted(set(includedFiles))
 
     if needsParseTU :
+        TLS().ReadTagLines = set()
         ParseTranslationUnit(tu, tmpFilePath)
         PerFileData[file]["NodeList"] = TLS().NodeList
+        RefuseUnreadTags(tu, tmpFilePath, file)
 
     if needsParseTU or needsCodeGen :
         FilesToCodeGen.add(file)
