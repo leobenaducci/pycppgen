@@ -465,6 +465,9 @@ kLayoutMix = """
         float4x4 M;
         SInner_pyhlslgen Inner[2];
         float2 Uv;
+        float16_t3 Half;
+        uint Y;
+        SInner_pyhlslgen After[2];
     };
     struct SUniformInner_pyhlslgen_uniform { float4 A; };
     struct SUniform_pyhlslgen_uniform { SUniformInner_pyhlslgen_uniform Inner; float3 B; float C; float4 D[3]; float4x4 M; };

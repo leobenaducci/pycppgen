@@ -684,11 +684,8 @@ def ParseFile(filePath : str, options : list) :
         #-ferror-limit=0: a libclang older than the standard library the build uses (MSVC 14.51's asks for Clang 20) reports
         #errors inside it, and at the default limit of 20 the parse stopped before the header's own declarations ("tagged
         #declarations were not reflected"). _ALLOW_COMPILER_AND_STL_VERSION_MISMATCH: the STL's switch for its version check.
-        #The two builtins that STL's type_traits uses and a Clang before 19 does not have are stubbed: pycppgen reads
-        #declarations, never what those traits answer.
         args = ['-x', 'c++', '-std=c++20', "-DPYCPPGEN", "-D__clang_major__=19", "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH", "-ferror-limit=0",
-                "-D__is_layout_compatible(a,b)=false", "-D__is_pointer_interconvertible_base_of(a,b)=false",
-                "-Wmacro-redefined", "-D_PYCPPGEN_=1"] + options
+                "-Wmacro-redefined", "-D_PYCPPGEN_=1"] + OldLibclangStubs() + options
         idx = clang.cindex.Index.create()
         tu = idx.parse(tmpPath, args = args, options = clang.cindex.TranslationUnit.PARSE_INCOMPLETE | clang.cindex.TranslationUnit.PARSE_SKIP_FUNCTION_BODIES)
 
@@ -1955,6 +1952,19 @@ def RefuseUnreadTags(tu, tmpPath : str, file : str) :
     report = "\n".join(f"  {file}({line}): a tag no declaration read" for line in unread)
     report += "".join(f"\n  parse error: {d.location.file.name}({d.location.line - (offset if ResolvePath(d.location.file.name) == tmp else 0)}): {d.spelling}" for d in errors[:20])
     raise RuntimeError(f"{file}: tagged declarations were not reflected (the parse stopped short of them?)\n{report}")
+
+#The two builtins that MSVC 14.51's type_traits uses and a libclang before 19 does not have, stubbed for that libclang only:
+#pycppgen reads declarations, never what those traits answer, and a newer libclang keeps its own builtins
+def OldLibclangStubs() -> list :
+    global _OldLibclangStubs
+    if "_OldLibclangStubs" not in globals() :
+        try :
+            from importlib.metadata import version
+            major = int(version("libclang").split(".")[0])
+        except Exception :
+            major = 0	#not the pip package: a system libclang, whose version is not known here; stub, as the older case is the one that fails
+        _OldLibclangStubs = ["-D__is_layout_compatible(a,b)=false", "-D__is_pointer_interconvertible_base_of(a,b)=false"] if major < 19 else []
+    return _OldLibclangStubs
 
 def ProcessFile(file : str, compilerOptions, cacheFileTime: float) :
     global OutdatedFiles, FilesToCodeGen, PerFileData

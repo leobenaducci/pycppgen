@@ -251,7 +251,8 @@ def AlignVectorArrays() -> bool :
 def LayoutSettings() -> str :
     return f"compiler={LayoutCompiler()};align_vector_arrays={int(AlignVectorArrays())}"
 
-kSlangScalarTypes : Final[dict] = { "float32" : "float", "float64" : "double", "float16" : "half", "int32" : "int", "uint32" : "uint",
+#float16 as float16_t, the name the DXC path gives a 16-bit float (spirv-cross's f16vecN), so the two write the same declaration
+kSlangScalarTypes : Final[dict] = { "float32" : "float", "float64" : "double", "float16" : "float16_t", "int32" : "int", "uint32" : "uint",
     "int64" : "int64_t", "uint64" : "uint64_t", "int16" : "int16_t", "uint16" : "uint16_t", "int8" : "int8_t", "uint8" : "uint8_t", "bool" : "bool" }
 
 #DXC lays the probe out and spirv-cross reflects it: each member as {name, type, offset, array, array_stride}, its type a Vulkan
@@ -481,8 +482,10 @@ def CodeGenHlslNode(hlslCode, node, generatedStructs : dict = {}) -> str:
     if AlignVectorArrays() and hlslLayout != "scalar" :
         padded = hlslTemp
         for attempt in range(len(members)) :
+            #an array of vectors or matrices, or of a generated struct whose size is a multiple of 16 (vectors inside, as a rule)
             misaligned = next((m for m in members if "array" in m and m["offset"] % 16 != 0
-                               and re.fullmatch(r"\w+?\d(x\d)?", kVkToHlsl.get(m["type"], m["type"])) and m["type"] not in generatedStructs), None)
+                               and ((m["type"] not in generatedStructs and re.fullmatch(r"\w+?\d(x\d)?", kVkToHlsl.get(m["type"], m["type"])))
+                                    or (m["type"] in generatedStructs and generatedStructs[m["type"]][1] % 16 == 0))), None)
             if misaligned is None :
                 break
             pad = 16 - misaligned["offset"] % 16
@@ -492,8 +495,10 @@ def CodeGenHlslNode(hlslCode, node, generatedStructs : dict = {}) -> str:
                 raise RuntimeError(f"pycppgen: could not find {misaligned['name']} in the probe of {node[ENode.Name]} to align it")
             padded = declPattern.sub(lambda match : padDecl + match.group(1), padded, count=1)
             members = LayOutStruct(padded, node, hlslLayout, vk_layout, generatedStructs)
-        #the probe's padding members are not the struct's: the gap they leave is padded below like any other
-        members = [m for m in members if not m["name"].startswith("_align")]
+        #the probe's padding members are not the struct's: the gap they leave is padded below like any other. By their exact
+        #name, so a member of the struct's own that starts with _align stays
+        alignName = re.compile(rf"_align\d+_{re.escape(node[ENode.Name])}")
+        members = [m for m in members if not alignName.fullmatch(m["name"])]
 
     offset = 0
     padNum = 0
