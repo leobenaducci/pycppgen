@@ -681,7 +681,14 @@ def ParseFile(filePath : str, options : list) :
         with open(tmpPath, "wt", encoding="utf-8", errors="surrogateescape") as tmpFile:
             tmpFile.write(contents)
 
-        args = ['-x', 'c++', '-std=c++20', "-DPYCPPGEN", "-D__clang_major__=19", "-Wmacro-redefined", "-D_PYCPPGEN_=1"] + options
+        #-ferror-limit=0: a libclang older than the standard library the build uses (MSVC 14.51's asks for Clang 20) reports
+        #errors inside it, and at the default limit of 20 the parse stopped before the header's own declarations ("tagged
+        #declarations were not reflected"). _ALLOW_COMPILER_AND_STL_VERSION_MISMATCH: the STL's switch for its version check.
+        #The two builtins that STL's type_traits uses and a Clang before 19 does not have are stubbed: pycppgen reads
+        #declarations, never what those traits answer.
+        args = ['-x', 'c++', '-std=c++20', "-DPYCPPGEN", "-D__clang_major__=19", "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH", "-ferror-limit=0",
+                "-D__is_layout_compatible(a,b)=false", "-D__is_pointer_interconvertible_base_of(a,b)=false",
+                "-Wmacro-redefined", "-D_PYCPPGEN_=1"] + options
         idx = clang.cindex.Index.create()
         tu = idx.parse(tmpPath, args = args, options = clang.cindex.TranslationUnit.PARSE_INCOMPLETE | clang.cindex.TranslationUnit.PARSE_SKIP_FUNCTION_BODIES)
 
@@ -2151,7 +2158,17 @@ def main(args : list) :
 
     #if the script is newer than the cache, remove all files as we need to rebuild everything
     outdatedCache = False
-    if not IsFileUpToDate(NewestScriptFile(), CacheFile) :
+    #the layout settings the cache was made with (pyhlslgen's LayoutSettings: the compiler that lays the HLSL structs out, the
+    #vector array alignment), beside it: a change lays every struct out again, as a newer script does
+    layoutSettingsFile = CacheFile + ".layout"
+    previousLayoutSettings = ""
+    if os.path.exists(layoutSettingsFile) :
+        with open(layoutSettingsFile, "rt") as file :
+            previousLayoutSettings = file.read().strip()
+    layoutSettingsChanged = bool(PreviousCache) and previousLayoutSettings != LayoutSettings()
+    if layoutSettingsChanged :
+        atomic_print(f"HLSL layout settings changed ({previousLayoutSettings or 'none recorded'} -> {LayoutSettings()})")
+    if layoutSettingsChanged or not IsFileUpToDate(NewestScriptFile(), CacheFile) :
         atomic_print("Outdated file cache")
         OutdatedFiles = set(FilesToParse)
         outdatedCache = True
@@ -2232,6 +2249,8 @@ def main(args : list) :
         #lists were sets, so the same input wrote a different cache every run. the node lists keep their
         #declaration order, which the generated code follows
         file.write(json.dumps({k : PerFileData[k] for k in sorted(PerFileData)}))
+    with open(layoutSettingsFile, "wt") as file :
+        file.write(LayoutSettings())
 
     #remove old files
     for file in FilesToRemove :

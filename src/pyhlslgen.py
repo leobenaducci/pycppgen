@@ -230,14 +230,169 @@ def FindShaderTool(envName : str, sdkName : str) -> str | None :
             return candidate
     return None
 
-#codegen: emit a hlsl node
-def CodeGenHlslNode(hlslCode, node, generatedStructs : dict = {}) -> str:
-    
+#the compiler that lays the HLSL structs out (PYCPPGEN_LAYOUT_COMPILER): "dxc" (the default: DXC compiles a probe shader,
+#spirv-cross reflects it), "slang" (slangc compiles it and reflects it as JSON), or "both" (each, and a struct the two lay out
+#differently fails the run, naming the member). A project that compiles its shaders with Slang lays its structs out with it, so
+#the C++ side always matches what that compiler reads.
+def LayoutCompiler() -> str :
+    compiler = (os.getenv("PYCPPGEN_LAYOUT_COMPILER") or "dxc").strip().lower()
+    if compiler not in ("dxc", "slang", "both") :
+        raise RuntimeError(f"pycppgen: PYCPPGEN_LAYOUT_COMPILER is '{compiler}': dxc, slang or both")
+    return compiler
+
+#PYCPPGEN_ALIGN_VECTOR_ARRAYS: when set (to anything but 0), an array of vectors (or of matrices) starts on a 16-byte boundary,
+#with padding ahead of it, in every layout but scalar: Slang's byte-address loads fault on a vector array that does not (a uint4
+#array at byte 132, say), where DXC reads it. It changes the layout of the structs it pads, so it is a choice, not a default.
+def AlignVectorArrays() -> bool :
+    value = os.getenv("PYCPPGEN_ALIGN_VECTOR_ARRAYS")
+    return bool(value) and value.strip() not in ("0", "")
+
+#what the generated layouts depend on beyond the headers: a change re-lays out every struct (pycppgen.py's cache)
+def LayoutSettings() -> str :
+    return f"compiler={LayoutCompiler()};align_vector_arrays={int(AlignVectorArrays())}"
+
+kSlangScalarTypes : Final[dict] = { "float32" : "float", "float64" : "double", "float16" : "half", "int32" : "int", "uint32" : "uint",
+    "int64" : "int64_t", "uint64" : "uint64_t", "int16" : "int16_t", "uint16" : "uint16_t", "int8" : "int8_t", "uint8" : "uint8_t", "bool" : "bool" }
+
+#DXC lays the probe out and spirv-cross reflects it: each member as {name, type, offset, array, array_stride}, its type a Vulkan
+#name (vec3), an HLSL scalar, or a generated struct's name
+def _LayOutWithDxc(hlslTemp : str, node, hlslLayout : str, vkLayout : str, generatedStructs : dict) -> list :
     dxc = FindShaderTool("PYCPPGEN_DXC", "dxc")
     spirvCross = FindShaderTool("PYCPPGEN_SPIRV_CROSS", "spirv-cross")
     if dxc is None or spirvCross is None :
         #used to test VULKAN_SDK against "", which getenv never returns, and then fail on "None\\bin\\dxc.exe"
         raise RuntimeError("pycppgen: dxc and spirv-cross are needed to lay out HLSL structs; set VULKAN_SDK, or PYCPPGEN_DXC and PYCPPGEN_SPIRV_CROSS")
+
+    #a folder of its own: the files used to be tmp__<struct>.tmp_hlsl in the working directory, where the
+    #worker threads laying out two structs of the same name (in different namespaces or headers) overwrote
+    #each other's shader
+    with tempfile.TemporaryDirectory(prefix="pycppgen_hlsl_") as tmpDir :
+        fileName = os.path.join(tmpDir, f"{node[ENode.Name]}.hlsl")
+        with open(fileName, "wt", encoding="utf-8") as file:
+            file.write(hlslTemp)
+
+        #one list element per argument: Windows joins the list back into a command line, so "-T cs_6_2" used
+        #to work there, but elsewhere it reaches dxc as a single argument with the profile " cs_6_2"
+        result = subprocess.run([dxc, "-spirv", "-fspv-target-env=vulkan1.3", "-fspv-reflect", vkLayout, "-enable-16bit-types", "-T", "cs_6_2", "-E", "main", "-Fo", f"{fileName}.spv", fileName], capture_output=True)
+
+        #a failure fails the run. it used to drop the struct from the .gen.hlsli and carry on, so the build
+        #broke later, or not at all if nothing used the struct yet; and any warning on stderr dropped it too
+        if result.returncode != 0 :
+            raise RuntimeError(f"dxc failed laying out {node[ENode.Name]}:\n{result.stderr.decode(errors='replace')}\n{hlslTemp}")
+        if result.stderr :
+            atomic_print(f"dxc, laying out {node[ENode.Name]}: {result.stderr.decode(errors='replace')}")
+
+        result = subprocess.run([spirvCross, f"{fileName}.spv", "--reflect", "--hlsl", "--hlsl-enable-16bit-types"], capture_output=True)
+        if result.returncode != 0 :
+            raise RuntimeError(f"spirv-cross failed reflecting {node[ENode.Name]}:\n{result.stderr.decode(errors='replace')}")
+        if result.stderr :
+            atomic_print(f"spirv-cross, reflecting {node[ENode.Name]}: {result.stderr.decode(errors='replace')}")
+
+    parsed = json.loads(result.stdout.decode())
+
+    #the exact name: this used to be a substring match, which could pick a nested struct whose name starts
+    #with this one's (SLightData for SLight) and lay this struct out as that one
+    expectedName = f"type.ConstantBuffer.{node[ENode.Name]}" if hlslLayout == "uniform" else node[ENode.Name]
+    expectedType = next((t for t in parsed["types"].values() if t["name"] == expectedName), None)
+
+    if expectedType == None :
+        raise RuntimeError(f"spirv-cross did not reflect {expectedName}, laying out {node[ENode.Name]}")
+
+    members = []
+    for member in expectedType["members"] :
+        typeName = member["type"]
+        # Resolve spirv-cross type ID to actual name (e.g. "_7" -> "SInner")
+        if typeName not in kVkToHlsl and typeName in parsed["types"] :
+            cleanName = RemoveHlsl(parsed["types"][typeName]["name"])
+            if cleanName in generatedStructs :
+                typeName = cleanName
+        entry = { "name" : member["name"], "type" : typeName, "offset" : int(member["offset"]) }
+        if "array" in member :
+            entry["array"] = list(member["array"])
+        if "array_stride" in member :
+            entry["array_stride"] = int(member["array_stride"])
+        members.append(entry)
+    return members
+
+def _SlangTypeName(t : dict, generatedStructs : dict) -> str :
+    kind = t["kind"]
+    if kind == "scalar" :
+        return kSlangScalarTypes[t["scalarType"]]
+    if kind == "vector" :
+        return f"{_SlangTypeName(t['elementType'], generatedStructs)}{t['elementCount']}"
+    if kind == "matrix" :
+        return f"{_SlangTypeName(t['elementType'], generatedStructs)}{t['rowCount']}x{t['columnCount']}"
+    if kind == "struct" :
+        return RemoveHlsl(t["name"])
+    raise RuntimeError(f"pycppgen: a member of kind {kind} that the Slang layout does not read")
+
+#slangc lays the probe out and reflects it as JSON: the members as _LayOutWithDxc gives them, with HLSL type names
+def _LayOutWithSlang(hlslTemp : str, node, hlslLayout : str, vkLayout : str, generatedStructs : dict) -> list :
+    slangc = FindShaderTool("PYCPPGEN_SLANGC", "slangc")
+    if slangc is None :
+        raise RuntimeError("pycppgen: slangc is needed to lay out HLSL structs with Slang; set PYCPPGEN_SLANGC, or VULKAN_SDK")
+
+    with tempfile.TemporaryDirectory(prefix="pycppgen_slang_") as tmpDir :
+        fileName = os.path.join(tmpDir, f"{node[ENode.Name]}.hlsl")
+        with open(fileName, "wt", encoding="utf-8") as file:
+            file.write(hlslTemp)
+        reflection = f"{fileName}.json"
+        result = subprocess.run([slangc, "-lang", "hlsl", "-target", "spirv", "-profile", "spirv_1_6", vkLayout, "-entry", "main", "-stage", "compute",
+                                 "-o", f"{fileName}.spv", "-reflection-json", reflection, fileName], capture_output=True)
+        if result.returncode != 0 or not os.path.exists(reflection) :
+            raise RuntimeError(f"slangc failed laying out {node[ENode.Name]}:\n{result.stderr.decode(errors='replace')}\n{hlslTemp}")
+        with open(reflection, "rt", encoding="utf-8") as file :
+            parsed = json.load(file)
+
+    parameter = next((p for p in parsed.get("parameters", []) if p.get("name") == "inBuffer"), None)
+    if parameter is None :
+        raise RuntimeError(f"slangc did not reflect inBuffer, laying out {node[ENode.Name]}")
+    bufferType = parameter["type"]
+    structType = bufferType.get("elementType") if bufferType.get("kind") == "constantBuffer" else bufferType.get("resultType")
+    if structType is None or structType.get("kind") != "struct" :
+        raise RuntimeError(f"slangc reflected inBuffer as {bufferType.get('kind')}, laying out {node[ENode.Name]}")
+
+    members = []
+    for field in structType["fields"] :
+        t = field["type"]
+        entry = { "name" : field["name"], "offset" : int(field["binding"]["offset"]) }
+        if t["kind"] == "array" :
+            dims = []
+            stride = int(t.get("uniformStride", 0))
+            while t["kind"] == "array" :
+                dims.append(int(t["elementCount"]))
+                t = t["elementType"]
+            entry["array"] = dims
+            entry["array_stride"] = stride
+        entry["type"] = _SlangTypeName(t, generatedStructs)
+        members.append(entry)
+    return members
+
+#the members of the probe's struct, from the compiler LayoutCompiler names; with "both", from each, and they must agree
+def LayOutStruct(hlslTemp : str, node, hlslLayout : str, vkLayout : str, generatedStructs : dict) -> list :
+    compiler = LayoutCompiler()
+    if compiler == "dxc" :
+        return _LayOutWithDxc(hlslTemp, node, hlslLayout, vkLayout, generatedStructs)
+    if compiler == "slang" :
+        return _LayOutWithSlang(hlslTemp, node, hlslLayout, vkLayout, generatedStructs)
+
+    dxcMembers = _LayOutWithDxc(hlslTemp, node, hlslLayout, vkLayout, generatedStructs)
+    slangMembers = _LayOutWithSlang(hlslTemp, node, hlslLayout, vkLayout, generatedStructs)
+    #the type names are each compiler's own spelling (vec3 / float3): what must agree is where each member is
+    def placement(m) :
+        return (m["name"], m["offset"], tuple(m.get("array", [])), m.get("array_stride"))
+    if [placement(m) for m in dxcMembers] != [placement(m) for m in slangMembers] :
+        lines = []
+        for d, sl in zip(dxcMembers, slangMembers) :
+            if placement(d) != placement(sl) :
+                lines.append(f"  {d['name']}: DXC offset {d['offset']} stride {d.get('array_stride')}, Slang {sl['name']} offset {sl['offset']} stride {sl.get('array_stride')}")
+        if len(dxcMembers) != len(slangMembers) :
+            lines.append(f"  DXC has {len(dxcMembers)} members, Slang {len(slangMembers)}")
+        raise RuntimeError(f"HLSL layout of {node[ENode.Name]} ({hlslLayout}): DXC and Slang disagree\n" + "\n".join(lines))
+    return dxcMembers
+
+#codegen: emit a hlsl node
+def CodeGenHlslNode(hlslCode, node, generatedStructs : dict = {}) -> str:
 
     hlslLayout = node[ENode.HlslLayout]
 
@@ -319,40 +474,26 @@ def CodeGenHlslNode(hlslCode, node, generatedStructs : dict = {}) -> str:
     else :
         vk_layout = "-fvk-use-dx-layout"
 
-    #a folder of its own: the files used to be tmp__<struct>.tmp_hlsl in the working directory, where the
-    #worker threads laying out two structs of the same name (in different namespaces or headers) overwrote
-    #each other's shader
-    with tempfile.TemporaryDirectory(prefix="pycppgen_hlsl_") as tmpDir :
-        fileName = os.path.join(tmpDir, f"{node[ENode.Name]}.hlsl")
-        with open(fileName, "wt", encoding="utf-8") as file:
-            file.write(hlslTemp)
+    members = LayOutStruct(hlslTemp, node, hlslLayout, vk_layout, generatedStructs)
 
-        #one list element per argument: Windows joins the list back into a command line, so "-T cs_6_2" used
-        #to work there, but elsewhere it reaches dxc as a single argument with the profile " cs_6_2"
-        result = subprocess.run([dxc, "-spirv", "-fspv-target-env=vulkan1.3", "-fspv-reflect", vk_layout, "-enable-16bit-types", "-T", "cs_6_2", "-E", "main", "-Fo", f"{fileName}.spv", fileName], capture_output=True)
-
-        #a failure fails the run. it used to drop the struct from the .gen.hlsli and carry on, so the build
-        #broke later, or not at all if nothing used the struct yet; and any warning on stderr dropped it too
-        if result.returncode != 0 :
-            raise RuntimeError(f"dxc failed laying out {node[ENode.Name]}:\n{result.stderr.decode(errors='replace')}\n{hlslTemp}")
-        if result.stderr :
-            atomic_print(f"dxc, laying out {node[ENode.Name]}: {result.stderr.decode(errors='replace')}")
-
-        result = subprocess.run([spirvCross, f"{fileName}.spv", "--reflect", "--hlsl", "--hlsl-enable-16bit-types"], capture_output=True)
-        if result.returncode != 0 :
-            raise RuntimeError(f"spirv-cross failed reflecting {node[ENode.Name]}:\n{result.stderr.decode(errors='replace')}")
-        if result.stderr :
-            atomic_print(f"spirv-cross, reflecting {node[ENode.Name]}: {result.stderr.decode(errors='replace')}")
-
-    parsed = json.loads(result.stdout.decode())
-
-    #the exact name: this used to be a substring match, which could pick a nested struct whose name starts
-    #with this one's (SLightData for SLight) and lay this struct out as that one
-    expectedName = f"type.ConstantBuffer.{node[ENode.Name]}" if hlslLayout == "uniform" else node[ENode.Name]
-    expectedType = next((t for t in parsed["types"].values() if t["name"] == expectedName), None)
-
-    if expectedType == None :
-        raise RuntimeError(f"spirv-cross did not reflect {expectedName}, laying out {node[ENode.Name]}")
+    #PYCPPGEN_ALIGN_VECTOR_ARRAYS: a vector (or matrix) array that does not start on 16 bytes gets padding ahead of it in the
+    #probe, which is laid out again; the padding is in the struct the generated code declares (applyPad, below)
+    if AlignVectorArrays() and hlslLayout != "scalar" :
+        padded = hlslTemp
+        for attempt in range(len(members)) :
+            misaligned = next((m for m in members if "array" in m and m["offset"] % 16 != 0
+                               and re.fullmatch(r"\w+?\d(x\d)?", kVkToHlsl.get(m["type"], m["type"])) and m["type"] not in generatedStructs), None)
+            if misaligned is None :
+                break
+            pad = 16 - misaligned["offset"] % 16
+            padDecl = f"\tuint _align{attempt}_{node[ENode.Name]}[{pad // 4}];\n" if pad % 4 == 0 else f"\tuint16_t _align{attempt}_{node[ENode.Name]}[{pad // 2}];\n"
+            declPattern = re.compile(rf"^(\t[^\n;]*\t{re.escape(misaligned['name'])}\[)", re.M)
+            if not declPattern.search(padded) :
+                raise RuntimeError(f"pycppgen: could not find {misaligned['name']} in the probe of {node[ENode.Name]} to align it")
+            padded = declPattern.sub(lambda match : padDecl + match.group(1), padded, count=1)
+            members = LayOutStruct(padded, node, hlslLayout, vk_layout, generatedStructs)
+        #the probe's padding members are not the struct's: the gap they leave is padded below like any other
+        members = [m for m in members if not m["name"].startswith("_align")]
 
     offset = 0
     padNum = 0
@@ -377,7 +518,7 @@ def CodeGenHlslNode(hlslCode, node, generatedStructs : dict = {}) -> str:
             padSize -= pad
             hlslResult += newDecl
 
-    for member in expectedType["members"]:
+    for member in members:
 
         #a member the GPU puts before the end of the previous one cannot be mirrored in C++, whose members do
         #not overlap. this used to pad by the absolute difference, which shifted every later member of the
@@ -400,16 +541,7 @@ def CodeGenHlslNode(hlslCode, node, generatedStructs : dict = {}) -> str:
         newDecl = "\t"
 
         memberTypeName = member["type"]
-        if memberTypeName in kVkToHlsl :
-            newDecl += kVkToHlsl[memberTypeName]
-        else :
-            # Resolve spirv-cross type ID to actual name (e.g. "_7" -> "SInner")
-            if memberTypeName in parsed["types"] :
-                resolvedName = parsed["types"][memberTypeName]["name"]
-                cleanName = RemoveHlsl(resolvedName)
-                if cleanName in generatedStructs :
-                    memberTypeName = cleanName
-            newDecl += memberTypeName
+        newDecl += kVkToHlsl.get(memberTypeName, memberTypeName)
 
         newDecl += f" {member["name"]}"
 

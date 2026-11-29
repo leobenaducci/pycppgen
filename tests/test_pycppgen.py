@@ -20,6 +20,7 @@ sys.path.insert(0, os.path.abspath(SRC))
 from pyhlslgen import FindShaderTool
 
 HAVE_SHADER_TOOLS = FindShaderTool("PYCPPGEN_DXC", "dxc") is not None and FindShaderTool("PYCPPGEN_SPIRV_CROSS", "spirv-cross") is not None
+HAVE_SLANG = FindShaderTool("PYCPPGEN_SLANGC", "slangc") is not None
 
 class Project :
     #<root>/source/<name> is the project, so the .gen.hlsli land in <root>/shaders/Types as they do in a real tree
@@ -48,9 +49,10 @@ class Project :
     def hlsli(self, name : str) -> str :
         return os.path.join(self.root, "shaders", "Types", name)
 
-    def run(self, *extra, check : bool = True, script : str = SCRIPT) -> subprocess.CompletedProcess :
+    def run(self, *extra, check : bool = True, script : str = SCRIPT, env : dict = None) -> subprocess.CompletedProcess :
         #a separate process per run, as a build does: pycppgen keeps its state in module globals
-        result = subprocess.run([sys.executable, script, self.path, *extra], capture_output=True, text=True, cwd=self.root)
+        runEnv = None if env is None else { **os.environ, **env }
+        result = subprocess.run([sys.executable, script, self.path, *extra], capture_output=True, text=True, cwd=self.root, env=runEnv)
         if check and result.returncode != 0 :
             raise AssertionError(f"pycppgen failed ({result.returncode}):\n{result.stdout}\n{result.stderr}")
         return result
@@ -447,6 +449,71 @@ class TestHlslOutputs(TestCase) :
         result = self.project.run("--P../lib", check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Same.gen.hlsli", result.stdout)
+
+#the structs every layout test of the Slang path lays out: each layout, a nested struct, arrays of scalars, vectors, structs and
+#matrices, and the case that made the option (a uint4 array straight after a scalar, at a 4-byte offset in a relaxed buffer)
+kLayoutMix = """
+    using int64_t = long long;
+    struct SInner_pyhlslgen { float3 A; uint B; };
+    struct SRelaxed_pyhlslgen
+    {
+        uint4 Data;
+        float3 Color;
+        float Opacity;
+        uint X;
+        uint4 Records[8];
+        float4x4 M;
+        SInner_pyhlslgen Inner[2];
+        float2 Uv;
+    };
+    struct SUniformInner_pyhlslgen_uniform { float4 A; };
+    struct SUniform_pyhlslgen_uniform { SUniformInner_pyhlslgen_uniform Inner; float3 B; float C; float4 D[3]; float4x4 M; };
+    struct SScalar_pyhlslgen_scalar { int64_t A; uint B; float3 C; float D[3]; };
+    """
+
+@unittest.skipUnless(HAVE_SHADER_TOOLS and HAVE_SLANG, "needs dxc, spirv-cross and slangc")
+class TestHlslLayoutSlang(TestCase) :
+    def generate(self, env : dict, check : bool = True) :
+        self.project.write("Mix.h", kLayoutMix)
+        result = self.project.run(check=check, env=env)
+        path = self.project.hlsli("Mix.gen.hlsli")
+        if not os.path.exists(path) :
+            return result, ""
+        with open(path, encoding="utf-8") as f :
+            return result, f.read()
+
+    def struct(self, hlsl : str, name : str) -> str :
+        start = hlsl.index(f"struct {name}\n")
+        return hlsl[start : hlsl.index("};", start)]
+
+    def test_dxc_and_slang_agree_on_every_layout(self) :
+        #both: each compiler lays every struct out, and a difference fails the run naming the member
+        result, hlsl = self.generate({ "PYCPPGEN_LAYOUT_COMPILER" : "both" })
+        self.assertHas("uint4 Records[8];", self.struct(hlsl, "SRelaxed"))
+
+    def test_slang_alone_generates_what_dxc_does(self) :
+        _, byDxc = self.generate({ "PYCPPGEN_LAYOUT_COMPILER" : "dxc" })
+        shutil.rmtree(self.tmp, ignore_errors=True)
+        self.project = Project(self.tmp)
+        _, bySlang = self.generate({ "PYCPPGEN_LAYOUT_COMPILER" : "slang" })
+        for name in ("SRelaxed", "SUniform", "SScalar") :
+            #the offsets and sizes, which are what the C++ side must match; the type spellings are the same HLSL names
+            self.assertEqual(self.struct(byDxc, name), self.struct(bySlang, name), name)
+
+    def test_a_vector_array_is_aligned_to_16_bytes_on_request(self) :
+        _, plain = self.generate({ "PYCPPGEN_LAYOUT_COMPILER" : "slang" })
+        self.assertHas("// Offset: 36 - Size: 128", self.struct(plain, "SRelaxed"))
+        _, aligned = self.generate({ "PYCPPGEN_LAYOUT_COMPILER" : "slang", "PYCPPGEN_ALIGN_VECTOR_ARRAYS" : "1" })
+        relaxed = self.struct(aligned, "SRelaxed")
+        self.assertHas("// Offset: 48 - Size: 128", relaxed)
+        #the gap is padding the C++ struct declares too, and nothing after the array moved relative to it
+        self.assertHas("_pad0_SRelaxed;", relaxed)
+
+    def test_a_change_of_layout_settings_lays_everything_out_again(self) :
+        self.generate({ "PYCPPGEN_LAYOUT_COMPILER" : "slang" })
+        result, aligned = self.generate({ "PYCPPGEN_LAYOUT_COMPILER" : "slang", "PYCPPGEN_ALIGN_VECTOR_ARRAYS" : "1" })
+        self.assertIn("HLSL layout settings changed", result.stdout)
+        self.assertHas("// Offset: 48 - Size: 128", self.struct(aligned, "SRelaxed"))
 
 @unittest.skipUnless(HAVE_SHADER_TOOLS, "needs dxc and spirv-cross")
 class TestHlslLayout(TestCase) :

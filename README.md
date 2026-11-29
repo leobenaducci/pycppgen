@@ -100,6 +100,21 @@ And function wrappers
       };
       ```
 
+### HLSL struct layouts
+
+A struct tagged as HLSL (`_pyhlslgen`, `_pyhlslgen_uniform`, `_pyhlslgen_scalar`) is laid out by a shader compiler, and the C++
+struct is generated to match it: a probe shader is compiled and its reflection read. The environment chooses how:
+
+- `PYCPPGEN_LAYOUT_COMPILER`: `dxc` (the default: DXC compiles the probe, spirv-cross reflects it), `slang` (slangc compiles it
+  and reflects it as JSON), or `both` (each, and a struct the two lay out differently fails the run, naming the member). A
+  project whose shaders compile with Slang lays its structs out with it, so the C++ side matches what that compiler reads.
+- `PYCPPGEN_DXC`, `PYCPPGEN_SPIRV_CROSS`, `PYCPPGEN_SLANGC`: the tools; otherwise the Vulkan SDK's (`VULKAN_SDK`).
+- `PYCPPGEN_ALIGN_VECTOR_ARRAYS=1`: an array of vectors or matrices starts on a 16-byte boundary, with padding ahead of it (every
+  layout but scalar). Slang's byte-address loads fault on a vector array that does not; it changes the layout of the structs it
+  pads.
+
+A change to these settings lays every struct out again (`pycppgen.cache.layout`, beside the cache).
+
 ## Contribution
 Feel free to fork the repository and submit pull requests. Suggestions and improvements are always welcome!
 
