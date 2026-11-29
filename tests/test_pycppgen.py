@@ -799,6 +799,55 @@ class TestStaleOutput(TestCase) :
         self.project.run()
         self.assertHas("get_B_member_variable_info", self.project.read("a.gen.h"))
 
+    def test_a_header_rewritten_with_the_same_mtime_is_parsed_again(self) :
+        header = self.project.write("a.h", """
+            //$[[pycppgen]]
+            struct S
+            {
+                //$[[pycppgen serialize]]
+                int A;
+            };
+            """)
+        before = os.path.getmtime(header)
+        self.project.run()
+        self.project.write("a.h", """
+            //$[[pycppgen]]
+            struct S
+            {
+                //$[[pycppgen serialize]]
+                int A;
+                //$[[pycppgen serialize]]
+                int B;
+            };
+            """)
+        os.utime(header, (before, before))
+        self.project.run()
+        self.assertHas("get_B_member_variable_info", self.project.read("a.gen.h"))
+
+    def test_an_include_rewritten_with_an_older_mtime_reparses_the_header(self) :
+        base = self.project.write("Base.h", """
+            #pragma once
+            //$[[pycppgen]]
+            struct SBase { virtual ~SBase() = default; int A; };
+            """)
+        self.project.write("Derived.h", """
+            #pragma once
+            #include "Base.h"
+            //$[[pycppgen]]
+            struct SDerived : SBase { int B; };
+            """)
+        self.project.run()
+        self.assertHas("virtual pycppgen<SBase>", self.project.read("Derived.gen.h"))
+        #the base loses its tag; Derived.h itself does not change, and Base.h's mtime does not pass the cache's
+        self.project.write("Base.h", """
+            #pragma once
+            struct SBase { virtual ~SBase() = default; int A; };
+            """)
+        old = os.path.getmtime(os.path.join(self.project.path, "pycppgen.cache")) - 10
+        os.utime(base, (old, old))
+        self.project.run()
+        self.assertHasNot("pycppgen<SBase>", self.project.read("Derived.gen.h"))
+
 class TestUnreadTags(TestCase) :
     #a parse libclang gives up on part way through a class (here a macro it does not know) left the tagged members
     #after that point out of the reflection, and the generation went on as if nothing had happened

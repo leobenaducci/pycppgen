@@ -1907,6 +1907,26 @@ def HashFile(file : str) -> str :
     with open(file, "rb") as f :
         return hashlib.sha1(f.read()).hexdigest()
 
+#the content of what a header includes, as one hash: an include rewritten without its modification time moving
+#past the cache's (the same race as a header's own) re-parses the header too. each file is read once a run.
+#pycppgen.h and the generated outputs are left out: the generation itself rewrites them, from headers whose own
+#content is already checked, and counting them would re-parse every header including one on every run
+IncludeHashes : dict[str, str] = {}
+
+def HashIncludes(files : list[str]) -> str :
+    h = hashlib.sha1()
+    for f in files :
+        name = os.path.basename(f)
+        if name == "pycppgen.h" or ".gen." in name :
+            continue
+        value = IncludeHashes.get(f)
+        if value is None :
+            value = HashFile(f) if os.path.exists(f) else "missing"
+            IncludeHashes[f] = value
+        h.update(f.encode("utf-8", "surrogateescape"))
+        h.update(value.encode())
+    return h.hexdigest()
+
 #a tag of the header that no declaration read: libclang, stopped by something it could not make sense of, skipped
 #what came after it (a class cut short), and its tagged members were left out of the reflection without a word.
 #errors alone do not tell: headers parse with some (an include outside the given paths, a .gen.hlsli not written
@@ -1982,6 +2002,10 @@ def ProcessFile(file : str, compilerOptions, cacheFileTime: float) :
                 if not isOutdated :
                     atomic_print(f"outdated include {f} in {file}")
                 break
+    if not needsParseTU and PerFileData[file].get("IncludesHash") != HashIncludes(PerFileData[file]["IncludedFiles"]) :
+        needsParseTU = True
+        if not isOutdated and "IncludesHash" in PerFileData[file] :
+            atomic_print(f"an include changed since it was parsed: {file}")
 
     tu = None
     tmpFilePath = None
@@ -1993,6 +2017,7 @@ def ProcessFile(file : str, compilerOptions, cacheFileTime: float) :
         for f in tu.get_includes() :
             includedFiles.append(ResolvePath(f.include.name))
         PerFileData[file]["IncludedFiles"] = sorted(set(includedFiles))
+        PerFileData[file]["IncludesHash"] = HashIncludes(PerFileData[file]["IncludedFiles"])
 
     if needsParseTU :
         TLS().ReadTagLines = set()
