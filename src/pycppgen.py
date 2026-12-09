@@ -353,6 +353,20 @@ def ParseVar(cursor, isFreeVariable : bool = False):
     
     return node
 
+#Is this method name one of a net_machine struct's machine hooks? The shapes come from vkfw's networking
+#plan (step 4e-6, section F): Enter<M>_<S>, Leave<M>_<S>, Tick<M>_<S> and Look<M>, M the machine member's
+#name. Only the spelling is matched here -- whether a name is a state the machine has is vkfw's content
+#check at registration; a method matching none of these stays out unless it carries a tag itself.
+def IsMachineHookName(name : str, machineFields : list) -> bool :
+    for machine in machineFields :
+        if name == "Look" + machine :
+            return True
+        for verb in ("Enter", "Leave", "Tick") :
+            head = verb + machine + "_"
+            if name.startswith(head) and len(name) > len(head) and name[len(head):].isidentifier() :
+                return True
+    return False
+
 #parse struct/class
 def ParseStruct(cursor, isHlslDecl : bool = False) :
     kind = EGlobals.kInvalid
@@ -367,6 +381,18 @@ def ParseStruct(cursor, isHlslDecl : bool = False) :
     node[ENode.MetaTemplateDecl] = ""
     node[ENode.Functions] = {}
     node[ENode.MemberAttributesOverride] = {}
+
+    #Machine hooks (vkfw's networking plan, step 4e-6, section F): a struct carrying a `net_machine` member
+    #declares that machine's hooks as untagged member functions -- Enter<M>_<S>, Leave<M>_<S>, Tick<M>_<S>
+    #and Look<M>. Collected here, before the loop below, because a hook may be declared ahead of its machine
+    #field; whether each name is a state the machine has is vkfw's content check at registration.
+    machineFields = []
+    for child in cursor.get_children() :
+        if child.kind == CursorKind.FIELD_DECL :
+            attribs = ParseComments(child, EKind.Unknown)
+            machine = attribs.get("net_machine")
+            if machine is not None and machine.lower() != "false" :
+                machineFields.append(str(child.spelling))
 
     for child in cursor.get_children() :
         
@@ -418,7 +444,11 @@ def ParseStruct(cursor, isHlslDecl : bool = False) :
 
         if not str(child.spelling).endswith("_pyhlslgen_uniform") and not str(child.spelling).endswith("_pyhlslgen_relaxed") and not str(child.spelling).endswith("_pyhlslgen_scalar") and not str(child.spelling).endswith("_pyhlslgen") :
             if not EGlobals.kInclude in flags or flags[EGlobals.kInclude] == False :
-                continue
+                #An untagged method that is a machine hook of this struct's net_machine members is included
+                #anyway -- the docs leave hooks untagged (networking plan, section F); every other untagged
+                #declaration stays out.
+                if not (child.kind == CursorKind.CXX_METHOD and machineFields and IsMachineHookName(str(child.spelling), machineFields)) :
+                    continue
 
         #class functions
         if child.kind == CursorKind.CXX_METHOD:

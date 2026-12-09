@@ -149,6 +149,87 @@ class TestPycppgenInclude(TestCase) :
         self.assertHas("struct pycppgen<ns::SPlain>", gen)
         self.assertHasNot("SOther", gen)
 
+class TestMachineHooks(TestCase) :
+    #vkfw's networking plan (step 4e-6, section F): a struct carrying a `net_machine` member declares that
+    #machine's hooks as untagged methods named Enter<M>_<S>, Leave<M>_<S>, Tick<M>_<S> and Look<M>. They are
+    #included without an annotation; every other untagged method stays out, as before.
+    def test_machine_hooks_are_reflected_without_an_annotation(self) :
+        self.project.write("a.h", """
+            //$[[pycppgen]]
+            struct SNetStateMachine { int Current; };
+            //$[[pycppgen]]
+            struct SCrate
+            {
+                //$[[pycppgen net_machine;initial=Whole;to=Whole:Cracked|Rubble,Cracked:Rubble]]
+                SNetStateMachine Life;
+                void EnterLife_Rubble(int from) {}
+                void LeaveLife_Whole(int to) {}
+                void TickLife_Cracked(float dt) {}
+                void LookLife(int state, float since) {}
+                void Unrelated() {}
+            };
+            """)
+        self.project.run()
+        gen = self.project.read("a.gen.h")
+        for name in ("EnterLife_Rubble", "LeaveLife_Whole", "TickLife_Cracked", "LookLife") :
+            self.assertHas(f'std::string_view("{name}")', gen)
+        self.assertHasNot('std::string_view("Unrelated")', gen)
+        #the machine annotation itself reaches the member's info verbatim -- vkfw's registration reads it there
+        self.assertHas('{ "net_machine", "" }', gen)
+        self.assertHas('{ "initial", "Whole" }', gen)
+        self.assertHas('{ "to", "Whole:Cracked|Rubble,Cracked:Rubble" }', gen)
+
+    def test_hook_shapes_need_a_machine_member_to_be_included(self) :
+        self.project.write("a.h", """
+            //$[[pycppgen]]
+            struct SCrate
+            {
+                int Health;
+                void EnterLife_Rubble(int from) {}
+                void LookLife(int state) {}
+            };
+            """)
+        self.project.run()
+        gen = self.project.read("a.gen.h")
+        self.assertHasNot('std::string_view("EnterLife_Rubble")', gen)
+        self.assertHasNot('std::string_view("LookLife")', gen)
+
+    def test_near_miss_names_are_not_hooks(self) :
+        self.project.write("a.h", """
+            //$[[pycppgen]]
+            struct SNetStateMachine { int Current; };
+            //$[[pycppgen]]
+            struct SCrate
+            {
+                //$[[pycppgen net_machine;initial=Whole]]
+                SNetStateMachine Life;
+                void EnterLife(int from) {}
+                void LookAtTarget() {}
+                void EnterDoor_Open(int from) {}
+            };
+            """)
+        self.project.run()
+        gen = self.project.read("a.gen.h")
+        self.assertHasNot('std::string_view("EnterLife")', gen)
+        self.assertHasNot('std::string_view("LookAtTarget")', gen)
+        self.assertHasNot('std::string_view("EnterDoor_Open")', gen)
+
+    def test_net_machine_false_is_not_a_machine(self) :
+        self.project.write("a.h", """
+            //$[[pycppgen]]
+            struct SNetStateMachine { int Current; };
+            //$[[pycppgen]]
+            struct SCrate
+            {
+                //$[[pycppgen net_machine=false]]
+                SNetStateMachine Life;
+                void LookLife(int state) {}
+            };
+            """)
+        self.project.run()
+        gen = self.project.read("a.gen.h")
+        self.assertHasNot('std::string_view("LookLife")', gen)
+
 class TestAttributeGrammar(unittest.TestCase) :
     def split(self, text) :
         from pycppgen import SplitAttributes
