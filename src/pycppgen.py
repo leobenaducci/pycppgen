@@ -441,6 +441,7 @@ def ParseStruct(cursor, isHlslDecl : bool = False) :
         if child.kind == CursorKind.USING_DECLARATION :
             name = str(child.spelling)
             attribs = ParseComments(child)
+            RefuseRenamedAttributes(f"{node.get(ENode.FullName, '?')}::{name}", attribs)
             #a function attribute is compiled into the member's info, which is the declaring type's (for_each_var
             #visits a base's members through the base), so an override here would never reach it: refused rather
             #than silently ignored
@@ -908,11 +909,22 @@ def GenerateMemberVariableStructDefinition(node : dict, var : dict, infoName : s
 #registration takes the pointer from here, which compiles one function per attribute; looking it up by name instead
 #(find_function_by_name, still generated for anything else that wants it) compiles the visitor against every reflected
 #function of the type, once per member, and that was most of vkfw.lib (#214).
-kFunctionAttributes = ("read_only", "hidden_if", "on_change")
+kFunctionAttributes = ("read_only", "hidden_if", "on_edit")
+
+#attributes renamed since they were written (old name -> new name). An annotation still using the old name fails the run,
+#naming the new one, instead of being kept as an attribute nothing reads (the callback would silently never be bound).
+#on_change -> on_edit: one letter from the engine's planned networking hook on_changed=, which is a different hook.
+kRenamedAttributes = {"on_change" : "on_edit"}
+
+def RefuseRenamedAttributes(where : str, attribs : dict) :
+    for old, new in kRenamedAttributes.items() :
+        if old in attribs :
+            raise ValueError(f"pycppgen: {where}: {old}= was renamed to {new}=; rename it in the annotation")
 
 def GenerateAttributeFunctionPointers(node : dict, var : dict, infoName : str, tabs : int) -> str :
     result = ""
     attribs = var.get(ENode.Attributes, {})
+    RefuseRenamedAttributes(f"{node[ENode.FullName]}::{var[ENode.Name]}", attribs)
     for attrib in kFunctionAttributes :
         if attrib not in attribs :
             continue

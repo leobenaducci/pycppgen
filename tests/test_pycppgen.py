@@ -192,7 +192,7 @@ class TestAttributes(TestCase) :
             //$[[pycppgen]]
             struct SThing
             {
-                //$[[pycppgen editable;read_only=IsLocked;hidden_if=IsHidden;on_change=OnLevelChanged]]
+                //$[[pycppgen editable;read_only=IsLocked;hidden_if=IsHidden;on_edit=OnLevelChanged]]
                 int Level;
             protected:
                 //$[[pycppgen]]
@@ -207,7 +207,7 @@ class TestAttributes(TestCase) :
         gen = self.project.read("a.gen.h")
         self.assertHas("static constexpr auto read_only_function() { return &Level_info::IsLocked; }", gen)
         self.assertHas("static constexpr auto hidden_if_function() { return &Level_info::IsHidden; }", gen)
-        self.assertHas("static constexpr auto on_change_function() { return &Level_info::OnLevelChanged; }", gen)
+        self.assertHas("static constexpr auto on_edit_function() { return &Level_info::OnLevelChanged; }", gen)
         self.assertHas("static bool find_function_by_name(", gen)
         #the pointers have the functions' own types, protected as they are
         path = self.project.write("check.cpp", """
@@ -215,7 +215,7 @@ class TestAttributes(TestCase) :
             using info_t = decltype(pycppgen<SThing>::get_Level_member_variable_info());
             bool (SThing::* readOnly)() const = info_t::read_only_function();
             bool (SThing::* hidden)() const = info_t::hidden_if_function();
-            void (SThing::* changed)() = info_t::on_change_function();
+            void (SThing::* changed)() = info_t::on_edit_function();
             """)
         self.assertEqual(CompileErrors(path, [self.project.path]), [])
 
@@ -230,13 +230,28 @@ class TestAttributes(TestCase) :
             };
             //$[[pycppgen]]
             struct SDerived : SBase {
-                //$[[pycppgen on_change=OnScaleChanged]]
+                //$[[pycppgen on_edit=OnScaleChanged]]
                 using SBase::Scale;
             };
             """)
         result = self.project.run(check=False)
         self.assertNotEqual(result.returncode, 0)
-        self.assertHas("on_change= on `using ...::Scale;` is not supported", result.stdout + result.stderr)
+        self.assertHas("on_edit= on `using ...::Scale;` is not supported", result.stdout + result.stderr)
+
+    def test_the_old_on_change_attribute_fails_the_run_naming_on_edit(self) :
+        self.project.write("a.h", """
+            //$[[pycppgen]]
+            struct SThing
+            {
+                //$[[pycppgen editable;on_change=OnLevelChanged]]
+                int Level;
+                //$[[pycppgen]]
+                void OnLevelChanged() {}
+            };
+            """)
+        result = self.project.run(check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertHas("SThing::Level: on_change= was renamed to on_edit=", result.stdout + result.stderr)
 
     def test_a_function_attribute_that_is_not_a_name_fails_the_run(self) :
         self.project.write("a.h", """
